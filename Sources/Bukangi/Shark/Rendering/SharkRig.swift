@@ -39,7 +39,7 @@ final class SharkRig {
     private static let faceUp = simd_quatf(angle: .pi / 2, axis: SIMD3(1, 0, 0))
 
     init() {
-        scene.lightingEnvironment.contents = Self.environmentCube()
+        scene.lightingEnvironment.contents = Self.sharedEnvironment
         scene.lightingEnvironment.intensity = 0.7
 
         let sun = SCNNode()
@@ -65,12 +65,10 @@ final class SharkRig {
     // MARK: Build
 
     private func build() {
-        let mesh = SkinnedShark.build()
+        let mesh = Self.sharedMesh
         let (geometry, weights, indices) = mesh.geometry()
 
-        let bodyTex = SharkTextures.body()
-        let finTex = SharkTextures.fin(lightUnderside: false)
-        let pectTex = SharkTextures.fin(lightUnderside: true)
+        let (bodyTex, finTex, pectTex) = Self.sharedTextures
         let mats = [bodyTex, finTex, pectTex].map { tex -> SCNMaterial in
             let m = SCNMaterial()
             m.lightingModel = .physicallyBased
@@ -253,6 +251,14 @@ final class SharkRig {
         node.simdPosition = SIMD3(Float(frame.midX), Float(frame.midY), 3000)
         return node
     }
+
+    // The mesh, textures and environment are the same for every Bukangi, so a school of them
+    // builds these once instead of once per shark.
+    private static let sharedMesh = SkinnedShark.build()
+    private static let sharedTextures = (SharkTextures.body(),
+                                         SharkTextures.fin(lightUnderside: false),
+                                         SharkTextures.fin(lightUnderside: true))
+    private static let sharedEnvironment = environmentCube()
 
     /// Cube map: +z (toward the viewer / water surface) bright, -z (the deep) dark.
     private static func environmentCube() -> [NSImage] {

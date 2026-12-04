@@ -1,23 +1,21 @@
 import AppKit
 import Metal
 
-/// One transparent, click-through overlay per display. The shark is drawn into a small
-/// CAMetalLayer that follows her around, instead of a full-screen view, so the GPU and the
-/// window server only ever touch the few hundred points she occupies.
+/// One transparent, click-through overlay per display. Each shark is drawn into its own small
+/// CAMetalLayer (a `Slot`) that follows her around, instead of a full-screen view, so the GPU
+/// and the window server only ever touch the few hundred points each one occupies.
 final class Overlay {
     let screen: NSScreen
     let frame: CGRect
     let window: OverlayWindow
-    let metalLayer = CAMetalLayer()
+    private let device: MTLDevice
     private let container: NSView
     private let rippleView: NSView
-    private let maskLayer = CALayer()
-    private var maskShapes: [CAShapeLayer] = []
-    private var lastMask: [(CGRect, CGFloat, [CGRect])] = []
-    private var visibleNow = false
+    private(set) var slots: [Slot] = []
 
     init(screen: NSScreen, device: MTLDevice) {
         self.screen = screen
+        self.device = device
         frame = screen.frame
         window = OverlayWindow(screen: screen)
         let bounds = CGRect(origin: .zero, size: frame.size)
@@ -27,18 +25,6 @@ final class Overlay {
         container = NSView(frame: bounds)
         container.wantsLayer = true
         container.autoresizingMask = [.width, .height]
-
-        metalLayer.device = device
-        metalLayer.pixelFormat = .bgra8Unorm_srgb
-        metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
-        metalLayer.framebufferOnly = true
-        metalLayer.isOpaque = false
-        metalLayer.presentsWithTransaction = true
-        metalLayer.contentsScale = screen.backingScaleFactor
-        metalLayer.actions = ["position": NSNull(), "bounds": NSNull(), "frame": NSNull(), "contents": NSNull(), "hidden": NSNull(), "opacity": NSNull(), "mask": NSNull()]
-        metalLayer.isHidden = true
-        container.layer?.addSublayer(metalLayer)
-        maskLayer.actions = ["position": NSNull(), "bounds": NSNull(), "frame": NSNull()]
 
         rippleView = NSView(frame: bounds)
         rippleView.wantsLayer = true
@@ -54,74 +40,113 @@ final class Overlay {
     func show() { window.orderFrontRegardless() }
     func hide() { window.orderOut(nil) }
 
-    /// Place the render layer over `region` (global points). Returns false when it's off this display.
-    func place(region: CGRect) -> Bool {
-        let local = region.offsetBy(dx: -frame.minX, dy: -frame.minY)
-        let onScreen = !region.isEmpty && local.intersects(CGRect(origin: .zero, size: frame.size))
-        if onScreen != visibleNow {
-            visibleNow = onScreen
-            metalLayer.isHidden = !onScreen
-        }
-        guard onScreen else { return false }
-        metalLayer.frame = local
-        let px = CGSize(width: (local.width * metalLayer.contentsScale).rounded(),
-                        height: (local.height * metalLayer.contentsScale).rounded())
-        if metalLayer.drawableSize != px { metalLayer.drawableSize = px }
-        return true
+    /// A new render layer for one more shark on this display.
+    func makeSlot() -> Slot {
+        let slot = Slot(device: device, scale: screen.backingScaleFactor, origin: frame.origin, size: frame.size)
+        container.layer?.addSublayer(slot.metalLayer)
+        slots.append(slot)
+        return slot
     }
 
-    /// `items`: windows that should hide the shark, with how strongly (0...1), in global points.
-    /// The mask lives on the small shark layer only (and is dropped when nothing covers her),
-    /// so the window server never has to composite a full-screen offscreen pass.
-    func updateMask(_ items: [(CGRect, CGFloat, [CGRect])]) {
-        let region = metalLayer.frame.offsetBy(dx: frame.minX, dy: frame.minY)
-        let local: [(CGRect, CGFloat, [CGRect])] = items.compactMap { r, a, hidden in
-            guard a > 0.01, r.intersects(region) else { return nil }
-            return (r.offsetBy(dx: -region.minX, dy: -region.minY), a,
-                    hidden.map { $0.offsetBy(dx: -region.minX, dy: -region.minY) })
-        }
-        if local.isEmpty {
-            if metalLayer.mask != nil { metalLayer.mask = nil }
-            lastMask = []
-            return
-        }
-        if metalLayer.mask == nil { metalLayer.mask = maskLayer }
-        maskLayer.frame = metalLayer.bounds
-        if local.count == lastMask.count
-            && zip(local, lastMask).allSatisfy({ $0.0 == $1.0 && abs($0.1 - $1.1) < 0.002 && $0.2 == $1.2 }) { return }
-        lastMask = local
+    func removeAllSlots() {
+        slots.forEach { $0.metalLayer.removeFromSuperlayer() }
+        slots.removeAll()
+    }
 
-        let bounds = metalLayer.bounds
-        let paths = local.map { r, a, hidden -> (CGPath, CGFloat) in
-            let window = CGPath(roundedRect: r, cornerWidth: 12, cornerHeight: 12, transform: nil)
-            guard !hidden.isEmpty else { return (window, a) }
-            let covering = CGMutablePath()
-            hidden.forEach { covering.addRect($0) }
-            return (window.subtracting(covering), a)
+    /// One shark's render layer on one display.
+    final class Slot {
+        let metalLayer = CAMetalLayer()
+        private let origin: CGPoint
+        private let size: CGSize
+        private let maskLayer = CALayer()
+        private var maskShapes: [CAShapeLayer] = []
+        private var lastMask: [(CGRect, CGFloat, [CGRect])] = []
+        private var visibleNow = false
+
+        init(device: MTLDevice, scale: CGFloat, origin: CGPoint, size: CGSize) {
+            self.origin = origin
+            self.size = size
+            metalLayer.device = device
+            metalLayer.pixelFormat = .bgra8Unorm_srgb
+            metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
+            metalLayer.framebufferOnly = true
+            metalLayer.isOpaque = false
+            metalLayer.presentsWithTransaction = true
+            metalLayer.contentsScale = scale
+            metalLayer.actions = ["position": NSNull(), "bounds": NSNull(), "frame": NSNull(), "contents": NSNull(), "hidden": NSNull(), "opacity": NSNull(), "mask": NSNull()]
+            metalLayer.isHidden = true
+            maskLayer.actions = ["position": NSNull(), "bounds": NSNull(), "frame": NSNull()]
         }
-        var shapes: [(CGPath, Float)] = []
-        let all = CGMutablePath()
-        for (p, _) in paths { all.addPath(p) }
-        shapes.append((CGPath(rect: bounds, transform: nil).subtracting(all), 1))
-        for (i, (p, a)) in paths.enumerated() where a < 0.99 {
-            let others = CGMutablePath()
-            for (j, (q, _)) in paths.enumerated() where j != i { others.addPath(q) }
-            shapes.append((others.isEmpty ? p : p.subtracting(others), Float(1 - a)))
+
+        /// Place the render layer over `region` (global points). Returns false when it's off this display.
+        func place(region: CGRect) -> Bool {
+            let local = region.offsetBy(dx: -origin.x, dy: -origin.y)
+            let onScreen = !region.isEmpty && local.intersects(CGRect(origin: .zero, size: size))
+            if onScreen != visibleNow {
+                visibleNow = onScreen
+                metalLayer.isHidden = !onScreen
+            }
+            guard onScreen else { return false }
+            metalLayer.frame = local
+            let px = CGSize(width: (local.width * metalLayer.contentsScale).rounded(),
+                            height: (local.height * metalLayer.contentsScale).rounded())
+            if metalLayer.drawableSize != px { metalLayer.drawableSize = px }
+            return true
         }
-        while maskShapes.count < shapes.count {
-            let s = CAShapeLayer()
-            s.fillColor = NSColor.black.cgColor
-            s.actions = ["path": NSNull(), "opacity": NSNull(), "hidden": NSNull()]
-            maskLayer.addSublayer(s)
-            maskShapes.append(s)
-        }
-        for (i, layer) in maskShapes.enumerated() {
-            if i < shapes.count {
-                layer.path = shapes[i].0
-                layer.opacity = shapes[i].1
-                layer.isHidden = false
-            } else {
-                layer.isHidden = true
+
+        /// `items`: windows that should hide the shark, with how strongly (0...1), in global points.
+        /// The mask lives on the small shark layer only (and is dropped when nothing covers her),
+        /// so the window server never has to composite a full-screen offscreen pass.
+        func updateMask(_ items: [(CGRect, CGFloat, [CGRect])]) {
+            let region = metalLayer.frame.offsetBy(dx: origin.x, dy: origin.y)
+            let local: [(CGRect, CGFloat, [CGRect])] = items.compactMap { r, a, hidden in
+                guard a > 0.01, r.intersects(region) else { return nil }
+                return (r.offsetBy(dx: -region.minX, dy: -region.minY), a,
+                        hidden.map { $0.offsetBy(dx: -region.minX, dy: -region.minY) })
+            }
+            if local.isEmpty {
+                if metalLayer.mask != nil { metalLayer.mask = nil }
+                lastMask = []
+                return
+            }
+            if metalLayer.mask == nil { metalLayer.mask = maskLayer }
+            maskLayer.frame = metalLayer.bounds
+            if local.count == lastMask.count
+                && zip(local, lastMask).allSatisfy({ $0.0 == $1.0 && abs($0.1 - $1.1) < 0.002 && $0.2 == $1.2 }) { return }
+            lastMask = local
+
+            let bounds = metalLayer.bounds
+            let paths = local.map { r, a, hidden -> (CGPath, CGFloat) in
+                let window = CGPath(roundedRect: r, cornerWidth: 12, cornerHeight: 12, transform: nil)
+                guard !hidden.isEmpty else { return (window, a) }
+                let covering = CGMutablePath()
+                hidden.forEach { covering.addRect($0) }
+                return (window.subtracting(covering), a)
+            }
+            var shapes: [(CGPath, Float)] = []
+            let all = CGMutablePath()
+            for (p, _) in paths { all.addPath(p) }
+            shapes.append((CGPath(rect: bounds, transform: nil).subtracting(all), 1))
+            for (i, (p, a)) in paths.enumerated() where a < 0.99 {
+                let others = CGMutablePath()
+                for (j, (q, _)) in paths.enumerated() where j != i { others.addPath(q) }
+                shapes.append((others.isEmpty ? p : p.subtracting(others), Float(1 - a)))
+            }
+            while maskShapes.count < shapes.count {
+                let s = CAShapeLayer()
+                s.fillColor = NSColor.black.cgColor
+                s.actions = ["path": NSNull(), "opacity": NSNull(), "hidden": NSNull()]
+                maskLayer.addSublayer(s)
+                maskShapes.append(s)
+            }
+            for (i, layer) in maskShapes.enumerated() {
+                if i < shapes.count {
+                    layer.path = shapes[i].0
+                    layer.opacity = shapes[i].1
+                    layer.isHidden = false
+                } else {
+                    layer.isHidden = true
+                }
             }
         }
     }

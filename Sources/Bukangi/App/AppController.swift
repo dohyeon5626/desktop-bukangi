@@ -1,17 +1,17 @@
 import AppKit
+import Metal
 import ServiceManagement
 
 final class AppController: NSObject, NSApplicationDelegate {
-    private let rig = SharkRig()
-    private let brain = SharkBrain()
+    private let device = MTLCreateSystemDefaultDevice()!
+    private lazy var queue = device.makeCommandQueue()!
+    private var school: [Bukangi] = []
     private let tracker = WindowTracker()
     private let loadMonitor = SystemLoadMonitor()
-    private lazy var sharkRenderer = SharkRenderer(scene: rig.scene)
     private var overlays: [Overlay] = []
-    private var occlusion: [CGWindowID: CGFloat] = [:]
     private var displayLink: CADisplayLink?
     private var lastTimestamp: CFTimeInterval = 0
-    private var shadowAmount = 0.0
+    private var calm = false
     private var backing: CGFloat = 2
     private var running = false
     private var statusItem: NSStatusItem!
@@ -21,6 +21,18 @@ final class AppController: NSObject, NSApplicationDelegate {
         var title: String { ["작게", "보통", "크게"][rawValue] }
         /// Body length as a fraction of the main display's width.
         var fraction: CGFloat { [0.095, 0.13, 0.17][rawValue] }
+    }
+
+    /// How many Bukangi swim at once. 1 keeps the original single shark.
+    private static let countOptions = [1, 10, 50, 200]
+
+    private var count: Int {
+        get {
+            if let env = ProcessInfo.processInfo.environment["BK_COUNT"], let n = Int(env), n > 0 { return min(n, 500) }
+            let n = UserDefaults.standard.object(forKey: "schoolCount") as? Int ?? 1
+            return max(1, min(n, 500))
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "schoolCount"); rebuildSchool() }
     }
 
     private var size: Size {
@@ -33,14 +45,12 @@ final class AppController: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildMenu()
         buildOverlays()
-        applySize()
         tracker.refreshNow()
-        brain.windows = tracker.windows
-        brain.reset()
+        rebuildSchool()
         loadMonitor.onChange = { [weak self] busy in self?.setCalm(busy) }
         loadMonitor.start()
         start()
-        if let force = ProcessInfo.processInfo.environment["BK_SUMMON"], !force.isEmpty { brain.summon() }
+        if let force = ProcessInfo.processInfo.environment["BK_SUMMON"], !force.isEmpty { school.forEach { $0.brain.summon() } }
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(spaceChanged),
@@ -52,13 +62,45 @@ final class AppController: NSObject, NSApplicationDelegate {
         overlays.forEach { $0.hide() }
         knownScreenFrames = NSScreen.screens.map(\.frame)
         let allowed = allowedScreens()
-        overlays = allowed.map { Overlay(screen: $0, device: sharkRenderer.device) }
+        overlays = allowed.map { Overlay(screen: $0, device: device) }
         backing = allowed.first?.backingScaleFactor ?? 2
         tracker.configure(primaryHeight: NSScreen.screens.first?.frame.height ?? 0, screens: knownScreenFrames)
-        brain.screens = overlays.map(\.frame)
+        attachSlots()
         if running { overlays.forEach { $0.show() } }
         restartDisplayLink()
         rebuildDisplayMenu()
+    }
+
+    // MARK: School
+
+    /// Adds or removes sharks until there are `count` of them, keeping the ones already swimming.
+    private func rebuildSchool() {
+        let want = count
+        if school.count > want { school.removeLast(school.count - want) }
+        while school.count < want {
+            let shark = Bukangi(device: device, queue: queue)
+            shark.brain.calm = calm
+            school.append(shark)
+        }
+        attachSlots()
+        applySize()
+        restartDisplayLink()
+        for shark in school where shark.brain.spine.isEmpty {
+            shark.brain.windows = tracker.windows
+            shark.brain.reset()
+        }
+        rebuildCountMenu()
+    }
+
+    /// Gives every shark one render layer on each display, and her brain the current screens.
+    private func attachSlots() {
+        overlays.forEach { $0.removeAllSlots() }
+        let frames = overlays.map(\.frame)
+        for shark in school {
+            shark.slots = overlays.map { $0.makeSlot() }
+            shark.hiddenUnderWindow = false
+            shark.brain.screens = frames
+        }
     }
 
     @objc private func screensChanged() {
@@ -131,7 +173,10 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private func applySize() {
         let main = NSScreen.screens.first?.frame ?? CGRect(x: 0, y: 0, width: 1512, height: 982)
-        brain.length = max(120, min(main.width, main.height * 1.6) * size.fraction)
+        let single = max(120, min(main.width, main.height * 1.6) * size.fraction)
+        // A school shrinks so 200 of them still leave some desktop to swim over.
+        let length = school.count <= 1 ? single : max(36, single * pow(CGFloat(school.count), -0.3))
+        school.forEach { $0.brain.length = length }
     }
 
     private func start() {
@@ -201,8 +246,8 @@ final class AppController: NSObject, NSApplicationDelegate {
         displayLink = nil
         guard running, !isSuspended, let view = overlays.first?.displayView else { return }
         let link = view.displayLink(target: self, selector: #selector(tick(_:)))
-        let fps: Float = brain.calm ? 30 : 60
-        fastMode = !brain.calm
+        let fps: Float = calm || bigSchool ? 30 : 60
+        fastMode = !calm && !bigSchool
         link.preferredFrameRateRange = CAFrameRateRange(minimum: fps / 2, maximum: fps, preferred: fps)
         link.add(to: .main, forMode: .common)
         displayLink = link
@@ -216,42 +261,48 @@ final class AppController: NSObject, NSApplicationDelegate {
         lastTimestamp = now
         dt = min(max(dt, 1.0 / 240), 1.0 / 20)
 
-        brain.windows = tracker.windows
-        brain.updateMouse(NSEvent.mouseLocation, dt: dt)
-        brain.step(dt)
+        let windows = tracker.windows
+        let mouse = NSEvent.mouseLocation
+        for shark in school {
+            shark.brain.windows = windows
+            shark.brain.updateMouse(mouse, dt: dt)
+            shark.brain.step(dt)
+        }
         adaptFrameRate(link)
-        updateOcclusion(dt)
-        applyPose(dt)
-        present(time: now)
-        emitEffects()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for shark in school {
+            applyPose(shark, dt)
+            present(shark, time: now)
+        }
+        CATransaction.commit()
+        school.forEach(emitEffects)
     }
 
-    /// 60 fps whenever she can be seen, since even a slow glide steps visibly at 30. Drop to 30
-    /// only when she's hidden under a window, very deep and blurred, or the Mac is busy.
+    /// Past this many sharks every frame costs a whole core, so a big school stays at 30 fps.
+    private var bigSchool: Bool { school.count > 20 }
+
+    /// 60 fps whenever one of them can be seen, since even a slow glide steps visibly at 30. Drop
+    /// to 30 only when they're all hidden under windows, very deep and blurred, or the Mac is busy.
     private var fastMode = true
     private func adaptFrameRate(_ link: CADisplayLink) {
-        let want = !brain.calm && !hiddenUnderWindow && (brain.depth < 0.8 || brain.excitement > 0.05)
+        let want = !calm && !bigSchool && school.contains { s in
+            !s.hiddenUnderWindow && (s.brain.depth < 0.8 || s.brain.excitement > 0.05)
+        }
         guard want != fastMode else { return }
         fastMode = want
         let fps: Float = want ? 60 : 30
         link.preferredFrameRateRange = CAFrameRateRange(minimum: fps / 2, maximum: fps, preferred: fps)
     }
 
-    private func updateOcclusion(_ dt: Double) {
-        // She only changes layers while clear of the window involved, so occlusion can switch instantly.
-        let front = Set(brain.frontWindows.map(\.id))
-        var next: [CGWindowID: CGFloat] = [:]
-        for w in brain.windows { next[w.id] = front.contains(w.id) ? 1 : 0 }
-        occlusion = next
-    }
-
-    private func applyPose(_ dt: Double) {
+    private func applyPose(_ shark: Bukangi, _ dt: Double) {
+        let brain = shark.brain
         let depths = brain.spineDepths
         let depth = depths.reduce(0, +) / Double(max(depths.count, 1))
         let h = 1 - depth
         let L = Double(brain.L)
-        shadowAmount += ((brain.layer == .top ? 1 : 0.6) - shadowAmount) * min(1, dt * 1.5)
-        rig.apply(SharkPose(
+        shark.shadowAmount += ((brain.layer == .top ? 1 : 0.6) - shark.shadowAmount) * min(1, dt * 1.5)
+        shark.rig.apply(SharkPose(
             bones: brain.spine,
             angles: brain.spineAngles,
             roll: brain.roll,
@@ -263,17 +314,18 @@ final class AppController: NSObject, NSApplicationDelegate {
             tintHead: 0.52 * pow(depths.first ?? depth, 1.2),
             tintTail: 0.52 * pow(depths.last ?? depth, 1.2),
             // The shadow fades out as she dives; deep down it would only smudge the blur.
-            shadowOpacity: (0.30 - 0.10 * h + 0.10 * depth) * shadowAmount * max(0, 1 - depth / 0.6),
+            shadowOpacity: (0.30 - 0.10 * h + 0.10 * depth) * shark.shadowAmount * max(0, 1 - depth / 0.6),
             shadowOffset: CGVector(dx: L * (0.03 + 0.11 * h), dy: -L * (0.04 + 0.15 * h)),
             shadowSoftness: 0.25 + 0.75 * h,
             cute: brain.cute))
-        sharkRenderer.setBlur(BlurTechnique.level(forPixels: max(2.0, 7.0 * pow(depth, 1.4) * Double(backing))))
+        shark.renderer.setBlur(BlurTechnique.level(forPixels: max(2.0, 7.0 * pow(depth, 1.4) * Double(backing))))
     }
 
     /// A fixed-size square around the shark and her shadow, snapped to the pixel grid. The size
     /// must stay constant: SceneKit sizes the blur pass's buffers once, so a changing viewport
     /// would stretch and crop her.
-    private func renderRegion() -> CGRect {
+    private func renderRegion(_ shark: Bukangi) -> CGRect {
+        let brain = shark.brain
         var minX = CGFloat.greatestFiniteMagnitude, maxX = -minX, minY = minX, maxY = -minX
         for p in brain.spine { minX = min(minX, p.x); maxX = max(maxX, p.x); minY = min(minY, p.y); maxY = max(maxY, p.y) }
         let L = brain.L
@@ -281,46 +333,42 @@ final class AppController: NSObject, NSApplicationDelegate {
         let cx = (minX + maxX) / 2 + L * (0.0125 + 0.0375 * h)
         let cy = (minY + maxY) / 2 - L * (0.0175 + 0.05 * h)
         let side = (brain.length * 1.6).rounded()
-        if side != regionSide {
-            regionSide = side
-            sharkRenderer.resetTechniques()
+        if side != shark.regionSide {
+            shark.regionSide = side
+            shark.renderer.resetTechniques()
         }
         let snap = { (v: CGFloat) in (v * self.backing).rounded() / self.backing }
         return CGRect(x: snap(cx - side / 2), y: snap(cy - side / 2), width: side, height: side)
     }
 
-    private var regionSide: CGFloat = 0
-    private var hiddenUnderWindow = false
-
-    private func present(time: CFTimeInterval) {
-        let region = renderRegion()
+    /// Called inside the frame's CATransaction.
+    private func present(_ shark: Bukangi, time: CFTimeInterval) {
+        let brain = shark.brain
+        // She only changes layers while clear of the window involved, so occlusion can switch instantly.
+        let front = Set(brain.frontWindows.map(\.id))
+        let region = renderRegion(shark)
         let items = brain.windows.compactMap { w -> (CGRect, CGFloat, [CGRect])? in
-            let a = occlusion[w.id] ?? 0
-            return a > 0.01 && w.frame.intersects(region) ? (w.frame, a, w.hiddenBy) : nil
+            front.contains(w.id) && w.frame.intersects(region) ? (w.frame, 1, w.hiddenBy) : nil
         }
         let covered = brain.windows.contains { w in
-            (occlusion[w.id] ?? 0) > 0.99 && w.frame.contains(region) && !w.hiddenBy.contains { $0.intersects(region) }
+            front.contains(w.id) && w.frame.contains(region) && !w.hiddenBy.contains { $0.intersects(region) }
         }
         if covered {
-            if !hiddenUnderWindow {
-                hiddenUnderWindow = true
-                CATransaction.begin(); CATransaction.setDisableActions(true)
-                overlays.forEach { $0.metalLayer.isHidden = true; _ = $0.place(region: .zero) }
-                CATransaction.commit()
+            if !shark.hiddenUnderWindow {
+                shark.hiddenUnderWindow = true
+                shark.slots.forEach { $0.metalLayer.isHidden = true; _ = $0.place(region: .zero) }
             }
             return
         }
-        hiddenUnderWindow = false
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        for o in overlays where o.place(region: region) {
-            o.updateMask(items)
-            sharkRenderer.render(region: region, into: o.metalLayer, time: time)
+        shark.hiddenUnderWindow = false
+        for slot in shark.slots where slot.place(region: region) {
+            slot.updateMask(items)
+            shark.renderer.render(region: region, into: slot.metalLayer, time: time)
         }
-        CATransaction.commit()
     }
 
-    private func emitEffects() {
+    private func emitEffects(_ shark: Bukangi) {
+        let brain = shark.brain
         let L = brain.L
         if brain.surfacedEvent {
             brain.surfacedEvent = false
@@ -333,9 +381,12 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     /// When the Mac is working hard, Bukangi sinks deep, slows down and renders at 30 fps.
     private func setCalm(_ calm: Bool) {
-        guard calm != brain.calm else { return }
-        brain.calm = calm
-        if calm { brain.calmDown() }
+        guard calm != self.calm else { return }
+        self.calm = calm
+        for shark in school {
+            shark.brain.calm = calm
+            if calm { shark.brain.calmDown() }
+        }
         restartDisplayLink()
     }
 
@@ -392,6 +443,10 @@ final class AppController: NSObject, NSApplicationDelegate {
         sizeItem.submenu = sizeMenu
         menu.addItem(sizeItem)
 
+        let countItem = NSMenuItem(title: "마릿수", action: nil, keyEquivalent: "")
+        countItem.submenu = countMenu
+        menu.addItem(countItem)
+
         let displays = NSMenuItem(title: "디스플레이", action: nil, keyEquivalent: "")
         displays.submenu = displayMenu
         menu.addItem(displays)
@@ -406,6 +461,26 @@ final class AppController: NSObject, NSApplicationDelegate {
         statusItem.menu = menu
     }
 
+    private let countMenu = NSMenu()
+
+    private func rebuildCountMenu() {
+        countMenu.removeAllItems()
+        let current = school.count
+        var options = Self.countOptions
+        if !options.contains(current) { options.append(current); options.sort() }
+        for n in options {
+            let item = NSMenuItem(title: n == 1 ? "한 마리" : "\(n)마리", action: #selector(setCount(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = n
+            item.state = n == current ? .on : .off
+            countMenu.addItem(item)
+        }
+    }
+
+    @objc private func setCount(_ sender: NSMenuItem) {
+        count = sender.tag
+    }
+
     @objc private func setSize(_ sender: NSMenuItem) {
         size = Size(rawValue: sender.tag) ?? .large
         sender.menu?.items.forEach { $0.state = $0.tag == sender.tag ? .on : .off }
@@ -417,7 +492,7 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     @objc private func summon() {
         if !running { start() }
-        brain.summon()
+        school.forEach { $0.brain.summon() }
     }
 
     @objc private func toggleLogin(_ sender: NSMenuItem) {
