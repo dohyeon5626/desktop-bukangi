@@ -15,13 +15,13 @@ final class SharkRenderer {
     private var blurLevel: Int?
     private let sampleCount: Int
 
-    init(scene: SCNScene) {
-        device = MTLCreateSystemDefaultDevice()!
-        queue = device.makeCommandQueue()!
-        renderer = SCNRenderer(device: device, options: nil)
+    init(scene: SCNScene, device: MTLDevice? = nil, queue: MTLCommandQueue? = nil) {
+        self.device = device ?? MTLCreateSystemDefaultDevice()!
+        self.queue = queue ?? self.device.makeCommandQueue()!
+        renderer = SCNRenderer(device: self.device, options: nil)
         renderer.scene = scene
         renderer.autoenablesDefaultLighting = false
-        sampleCount = device.supportsTextureSampleCount(4) ? 4 : 1
+        sampleCount = self.device.supportsTextureSampleCount(4) ? 4 : 1
         let cam = SCNCamera()
         cam.usesOrthographicProjection = true
         cam.zNear = 1
